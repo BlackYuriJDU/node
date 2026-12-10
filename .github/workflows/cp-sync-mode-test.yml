@@ -1,0 +1,42 @@
+name: cpSync mode build and test
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or ref to build and test
+        required: true
+        default: fix/cp-sync-mode-flags
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'fix/cp-sync-mode-flags' }}
+
+      - name: Configure
+        run: ./configure
+
+      - name: Build
+        run: make -j4
+
+      - name: Lint JS
+        run: make lint-js
+
+      - name: Lint C++
+        run: make lint-cpp
+
+      - name: Run fs.cp tests
+        run: python3 tools/test.py test/parallel/test-fs-cp
