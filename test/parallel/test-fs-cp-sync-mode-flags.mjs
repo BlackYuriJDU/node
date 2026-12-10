@@ -10,21 +10,39 @@ import fixtures from '../common/fixtures.js';
 tmpdir.refresh();
 
 const src = fixtures.path('copy/kitchen-sink');
-const dest = nextdir();
-try {
-  cpSync(src, dest, mustNotMutateObjectDeep({
-    recursive: true,
-    mode: constants.COPYFILE_FICLONE_FORCE,
-  }));
-} catch (err) {
-  // If the platform does not support `COPYFILE_FICLONE_FORCE` operation,
-  // it should enter this path.
-  assert.strictEqual(err.syscall, 'copyfile');
-  assert(err.code === 'ENOTSUP' || err.code === 'ENOTTY' ||
-    err.code === 'ENOSYS' || err.code === 'EXDEV');
-  process.exit(0);
+const mode = constants.COPYFILE_FICLONE_FORCE;
+
+function copy(filter) {
+  const dest = nextdir();
+  const options = { recursive: true, mode };
+  if (filter !== undefined) options.filter = filter;
+  try {
+    cpSync(src, dest, mustNotMutateObjectDeep(options));
+    return { dest };
+  } catch (err) {
+    return { err };
+  }
 }
 
-// If the platform support `COPYFILE_FICLONE_FORCE` operation,
-// it should reach to here.
-assertDirEquivalent(src, dest);
+// The C++ fast path (no filter) and the JavaScript walk (filter) must honor
+// `mode` the same way.
+const fast = copy();
+const walk = copy(() => true);
+
+assert.strictEqual(fast.err === undefined, walk.err === undefined);
+for (const { err } of [fast, walk]) {
+  if (err !== undefined) {
+    // If the platform does not support `COPYFILE_FICLONE_FORCE`,
+    // it should enter this path.
+    assert.strictEqual(err.syscall, 'copyfile');
+    assert(err.code === 'ENOTSUP' || err.code === 'ENOTTY' ||
+      err.code === 'ENOSYS' || err.code === 'EXDEV');
+  }
+}
+
+// If the platform supports `COPYFILE_FICLONE_FORCE`, both copies should have
+// produced an equivalent tree.
+if (fast.err === undefined) {
+  assertDirEquivalent(src, fast.dest);
+  assertDirEquivalent(src, walk.dest);
+}

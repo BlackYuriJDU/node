@@ -4928,7 +4928,8 @@ struct CpDirOptions {
 
 CpError CopyFileFresh(const std::filesystem::path& src,
                       const std::filesystem::path& dest,
-                      int flags) {
+                      int flags,
+                      bool exclusive) {
   uv_fs_t req;
   auto cleanup = OnScopeLeave([&req]() { uv_fs_req_cleanup(&req); });
   auto src_str = ConvertPathToUTF8(src);
@@ -4937,7 +4938,7 @@ CpError CopyFileFresh(const std::filesystem::path& src,
                           &req,
                           src_str.c_str(),
                           dest_str.c_str(),
-                          flags | UV_FS_COPYFILE_EXCL,
+                          exclusive ? flags | UV_FS_COPYFILE_EXCL : flags,
                           nullptr);
   if (rc < 0) {
     return CpError::Uv(rc, "copyfile", dest_str);
@@ -5202,8 +5203,43 @@ CpError CopyDirRecursive(const std::filesystem::path& src_path,
         bool copied = true;
         if (options.fresh_destination) {
           CpError fresh = CopyFileFresh(
-              dir_entry.path(), dest_file_path, options.copyfile_flags);
+              dir_entry.path(), dest_file_path, options.copyfile_flags, true);
           if (fresh.kind != CpError::kNone) return fresh;
+        } else if (options.copyfile_flags != 0) {
+          // Honor the fs.copyFile() mode flags like the JavaScript walk and
+          // the fs.cp() path do. std::filesystem::copy_file() cannot take
+          // them, so reproduce its skip/overwrite semantics around
+          // uv_fs_copyfile(). It refuses to overwrite anything but a regular
+          // file, so fall back to it for other kinds of destination.
+          std::error_code dest_error;
+          const auto dest_status =
+              std::filesystem::status(dest_file_path, dest_error);
+          const bool dest_exists = std::filesystem::exists(dest_status);
+          if (!dest_error &&
+              (!dest_exists || std::filesystem::is_regular_file(dest_status))) {
+            if (dest_exists && !options.force) {
+              if (options.error_on_exist) {
+                return {CpError::kEexist,
+                        0,
+                        "cp",
+                        SPrintF("[ERR_FS_CP_EEXIST]: Target already exists: "
+                                "cp returned EEXIST (%s already exists)",
+                                dest_file_path),
+                        {}};
+              }
+              continue;
+            }
+            // COPYFILE_EXCL only makes sense while the destination is absent.
+            const int flags = dest_exists ?
+                options.copyfile_flags & ~UV_FS_COPYFILE_EXCL :
+                options.copyfile_flags;
+            CpError fresh = CopyFileFresh(dir_entry.path(), dest_file_path,
+                                          flags, !dest_exists);
+            if (fresh.kind != CpError::kNone) return fresh;
+          } else {
+            copied = std::filesystem::copy_file(
+                dir_entry.path(), dest_file_path, file_copy_opts, error);
+          }
         } else {
           copied = std::filesystem::copy_file(
               dir_entry.path(), dest_file_path, file_copy_opts, error);
@@ -5321,8 +5357,8 @@ static void CpSyncOverrideFile(const FunctionCallbackInfo<Value>& args) {
 }
 
 static void CpSyncCopyDir(const FunctionCallbackInfo<Value>& args) {
-  CHECK_EQ(args.Length(), 7);  // src, dest, force, dereference, errorOnExist,
-                               // verbatimSymlinks, preserveTimestamps
+  CHECK_EQ(args.Length(), 8);  // src, dest, force, dereference, errorOnExist,
+                               // verbatimSymlinks, preserveTimestamps, mode
 
   Environment* env = Environment::GetCurrent(args);
   Isolate* isolate = env->isolate();
@@ -5341,6 +5377,11 @@ static void CpSyncCopyDir(const FunctionCallbackInfo<Value>& args) {
   bool verbatim_symlinks = args[5]->IsTrue();
   bool preserve_timestamps = args[6]->IsTrue();
 
+  int mode;
+  if (!GetValidFileMode(env, args[7], UV_FS_COPYFILE).To(&mode)) {
+    return;
+  }
+
   auto src_path = src.ToPath();
   auto dest_path = dest.ToPath();
 
@@ -5353,7 +5394,7 @@ static void CpSyncCopyDir(const FunctionCallbackInfo<Value>& args) {
                                     verbatim_symlinks,
                                     preserve_timestamps,
                                     false,
-                                    0});
+                                    mode});
   if (error.kind != CpError::kNone) {
     error.Throw(env);
   }
