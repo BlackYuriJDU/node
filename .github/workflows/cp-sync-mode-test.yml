@@ -39,4 +39,4 @@ jobs:
         run: make lint-cpp
 
       - name: Run fs.cp tests
-        run: python3 tools/test.py test/parallel/test-fs-cp
+        run: python3 tools/test.py test/parallel/test-fs-cp*
